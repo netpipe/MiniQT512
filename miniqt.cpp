@@ -546,10 +546,15 @@ public:
     /* --- tree --- */
     Widget* parentWidget() const { return parent_; }
     const std::vector<Widget*>& children() const { return children_; }
-    void addChild(Widget* c) {
+    // returns false (and changes nothing) for null, itself, or one of its own ancestors (would make a cycle)
+    bool addChild(Widget* c) {
+        if (!c || c == this) return false;
+        for (const Widget* a = parent_; a; a = a->parent_) if (a == c) return false;
+        if (c->parent_ == this) return true;
         if (c->parent_) c->parent_->removeChild(c);
         c->parent_ = this;
         children_.push_back(c);
+        return true;
     }
     void removeChild(Widget* c) {
         auto it = std::find(children_.begin(), children_.end(), c);
@@ -571,7 +576,7 @@ public:
     }
 
     /* --- layout --- */
-    void setLayout(Layout* l);
+    bool setLayout(Layout* l);
     Layout* layout() const { return layout_; }
 
     /* --- window-ness --- */
@@ -653,31 +658,42 @@ private:
 class Layout {
 public:
     explicit Layout(int spacing = 6) : spacing_(spacing) {}
-    virtual ~Layout() {
-        for (auto& it : items_) delete it.layout;   // nested layouts owned; widgets not
-    }
+    virtual ~Layout();                             // defined after Widget (detaches from its owner)
+    Layout* parentLayout() const { return parentLayout_; }
+    bool isInstalled() const { return parentLayout_ || installedOn_; }   // already owned somewhere
     void setMargins(int m) { margin_ = m; reapply(); }
     void setContentsMargins(int m) { setMargins(m); }
     void setSpacing(int s) { spacing_ = s; reapply(); }
-    void addWidget(Widget* w, int stretch = 0) {
+    static int clampStretch(int s) { return s < 0 ? 0 : (s > 1000000 ? 1000000 : s); }   // negative = 0
+    bool addWidget(Widget* w, int stretch = 0) {
+        if (!w) return false;
+        for (const Item& it : items_) if (it.w == w) return false;           // already in this layout
         items_.push_back(Item());
         items_.back().w = w;
-        items_.back().stretch = stretch;
+        items_.back().stretch = clampStretch(stretch);
         if (owner_) { owner_->addChild(w); reapply(); }
+        return true;
     }
-    void addLayout(Layout* l, int stretch = 0) {
+    // A layout has exactly one owner. Refused (returns false, nothing changes): null, itself, a layout that
+    // already belongs to another layout or widget, or one of our own parents (a cycle). Before, adding the
+    // same layout twice or to two parents made both delete it = double free.
+    bool addLayout(Layout* l, int stretch = 0) {
+        if (!l || l == this || l->isInstalled()) return false;
+        for (const Layout* a = parentLayout_; a; a = a->parentLayout_) if (a == l) return false;
         items_.push_back(Item());
         items_.back().layout = l;
-        items_.back().stretch = stretch;
+        items_.back().stretch = clampStretch(stretch);
+        l->parentLayout_ = this;
         // the nested layout may already hold widgets: they become children of our owner too
         // (before: widgets added to a row BEFORE the row was added were never parented = invisible)
         l->setOwner(owner_);
         reapply();
+        return true;
     }
     void addStretch(int stretch = 1) {
         items_.push_back(Item());
         items_.back().spacer = true;
-        items_.back().stretch = stretch;
+        items_.back().stretch = clampStretch(stretch);
         reapply();
     }
     void addSpacing(int px) {
@@ -685,6 +701,14 @@ public:
         items_.back().spacer = true;
         items_.back().fixed = px;
         reapply();
+    }
+    // takes a nested layout back out (the caller owns it again); also searches nested layouts
+    bool removeLayout(Layout* l) {
+        for (size_t i = 0; i < items_.size(); ++i) {
+            if (items_[i].layout == l) { l->parentLayout_ = nullptr; l->owner_ = nullptr; items_.erase(items_.begin() + i); reapply(); return true; }
+            if (items_[i].layout && items_[i].layout->removeLayout(l)) return true;
+        }
+        return false;
     }
     bool removeWidget(Widget* w) {     // also searches nested layouts
         for (size_t i = 0; i < items_.size(); ++i) {
@@ -732,38 +756,44 @@ protected:
         for (auto& it : items_) if (!(it.w && it.w->isHidden())) vis.push_back(&it);
         int n = (int)vis.size();
         if (n <= 0 || a.w <= 0 || a.h <= 0) return;
-        int avail = (horiz ? a.w : a.h) - spacing_ * (n - 1);
-        int totalHint = 0, totalStretch = 0;
-        for (auto* it : vis) { totalHint += hintAlong(*it, horiz); totalStretch += it->stretch; }
+        // 64-bit totals: no overflow however many items or how big their hints / stretch factors
+        long long avail = (long long)(horiz ? a.w : a.h) - (long long)spacing_ * (n - 1);
+        long long totalHint = 0, totalStretch = 0;
+        for (auto* it : vis) { totalHint += std::max(0, hintAlong(*it, horiz)); totalStretch += it->stretch; }
         // extra space goes to the items with a stretch factor; with none, items keep their natural
         // size (like Qt's fixed-height buttons/labels) and the free space stays at the end.
         // If space is short, everything shrinks proportionally to its natural size.
-        int extra = avail - totalHint;
-        int pos = horiz ? a.x : a.y, given = 0, stretchSeen = 0;
+        const long long extra = avail - totalHint;
+        long long given = 0, stretchSeen = 0;
+        int pos = horiz ? a.x : a.y;
         for (int i = 0; i < n; ++i) {
             Item& it = *vis[i];
-            int sz = hintAlong(it, horiz);
+            long long sz = std::max(0, hintAlong(it, horiz));
             if (extra > 0 && totalStretch > 0 && it.stretch > 0) {
+                // stretches are 0..1e6 and stretchSeen <= totalStretch, so the share is 0..extra (fits int)
                 stretchSeen += it.stretch;
-                int share = (int)((long long)extra * stretchSeen / totalStretch) - given;   // no rounding loss
+                const long long share = extra * stretchSeen / totalStretch - given;   // no rounding loss
                 given += share;
                 sz += share;
             } else if (extra < 0 && totalHint > 0) {
-                sz += (int)((long long)extra * sz / totalHint);
+                sz += extra * sz / totalHint;                // shrink in proportion, never below 0
             }
             if (sz < 0) sz = 0;
+            if (sz > 1000000) sz = 1000000;
             int cross = horiz ? a.h : a.w;
-            Rect sub = horiz ? Rect(pos, a.y, sz, cross) : Rect(a.x, pos, cross, sz);
+            Rect sub = horiz ? Rect(pos, a.y, (int)sz, cross) : Rect(a.x, pos, cross, (int)sz);
             if (it.w) it.w->setGeometry(sub);
             else if (it.layout) it.layout->apply(sub);
-            pos += sz + spacing_;
+            pos += (int)sz + spacing_;
         }
     }
     void reapply() { if (owner_) owner_->relayout(); }
 
     std::vector<Item> items_;
     int spacing_ = 6, margin_ = 8;
-    Widget* owner_ = nullptr;
+    Widget* owner_ = nullptr;          // the widget whose children our widgets are
+    Layout* parentLayout_ = nullptr;   // the layout we are nested in (it deletes us)
+    Widget* installedOn_ = nullptr;    // the widget we are set on with setLayout() (it deletes us)
     friend class Widget;
 };
 
@@ -781,11 +811,26 @@ public:
     bool horizontal() const override { return false; }
 };
 
-inline void Widget::setLayout(Layout* l) {
-    if (l == layout_) return;
-    delete layout_;
+// Refused (returns false) for a layout that already belongs to another widget or layout.
+inline bool Widget::setLayout(Layout* l) {
+    if (l == layout_) return true;
+    if (l && l->isInstalled()) return false;
+    Layout* old = layout_;
+    layout_ = nullptr;
+    if (old) { old->installedOn_ = nullptr; delete old; }
     layout_ = l;
-    if (l) { l->setOwner(this); l->reapply(); }
+    if (l) { l->installedOn_ = this; l->setOwner(this); l->reapply(); }
+    return true;
+}
+inline Layout::~Layout() {
+    // detach first, so deleting a layout by hand leaves no dangling pointer behind (no double free later)
+    if (parentLayout_) {
+        auto& v = parentLayout_->items_;
+        for (size_t i = 0; i < v.size(); ++i) if (v[i].layout == this) { v.erase(v.begin() + i); break; }
+    }
+    if (installedOn_ && installedOn_->layout_ == this) installedOn_->layout_ = nullptr;
+    std::vector<Item> items; items.swap(items_);
+    for (auto& it : items) if (it.layout) { it.layout->parentLayout_ = nullptr; delete it.layout; }   // nested layouts owned; widgets not
 }
 inline void Widget::relayout() { if (layout_) layout_->apply(rect()); }
 
@@ -804,10 +849,16 @@ public:
     void setSingleShot(bool s) { single_ = s; }
     void setInterval(int msec) { interval_ = msec; }
     static void singleShot(int msec, std::function<void()> f) {
+        if (!f) return;                                   // an empty callback would throw when called
         Timer* t = new Timer();
         t->single_ = true;
-        t->timeout.connect([t, f] { f(); delete t; });
+        t->autoDelete_ = true;                            // deleted by the loop AFTER its signal returns
+        t->timeout.connect(std::move(f));
         t->start(msec);
+    }
+    static void deletePendingSingleShots() {              // Application's destructor: no leak at exit
+        std::vector<Timer*> v = g_timers();
+        for (Timer* t : v) if (t->autoDelete_) delete t;
     }
 
     Signal<> timeout;
@@ -815,7 +866,7 @@ public:
     // internal state (Application reads these)
     long long deadline_ = 0;
     int interval_ = 0;
-    bool active_ = false, single_ = false;
+    bool active_ = false, single_ = false, autoDelete_ = false;
 
     static std::vector<Timer*>& g_timers() { static std::vector<Timer*> v; return v; }
 };
@@ -907,6 +958,7 @@ inline Widget::~Widget() {
     }
     // the layout only points at the children; drop it first so nothing re-lays out half-deleted widgets
     Layout* l = layout_; layout_ = nullptr;
+    if (l) l->installedOn_ = nullptr;
     for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
         (*it)->parent_ = nullptr;
         delete *it;
@@ -1400,7 +1452,11 @@ void Application::fireTimers() {
         if (std::find(live.begin(), live.end(), t) == live.end()) continue;
         if (!t->active_) continue;
         if (t->deadline_ <= now) {
-            if (t->single_) { t->active_ = false; t->timeout.emit(); }
+            if (t->single_) {
+                t->active_ = false; t->timeout.emit();
+                auto& live2 = Timer::g_timers();             // the slot may have deleted it
+                if (t->autoDelete_ && std::find(live2.begin(), live2.end(), t) != live2.end()) delete t;
+            }
             else { t->deadline_ = now + t->interval_; t->timeout.emit(); }
         }
     }
@@ -1765,6 +1821,7 @@ Application::Application(int& argc, char** argv) {
 }
 
 Application::~Application() {
+    Timer::deletePendingSingleShots();   // singleShots that never fired: freed, no leak at exit
     if (g_app_ == this) g_app_ = nullptr;
 }
 
@@ -2139,6 +2196,7 @@ Application::Application(int& argc, char** argv) {
 }
 
 Application::~Application() {
+    Timer::deletePendingSingleShots();   // singleShots that never fired: freed, no leak at exit
     if (g_app_ == this) g_app_ = nullptr;
 }
 
