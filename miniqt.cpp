@@ -33,12 +33,20 @@
 #    error "macOS: compile as Objective-C++:  clang++ -x objective-c++ miniqt.cpp -framework Cocoa"
 #  endif
 #  import <Cocoa/Cocoa.h>
+#  ifdef MINIQT_OPENGL
+#    define GL_SILENCE_DEPRECATION
+#    import <OpenGL/gl.h>
+#  endif
 #else
 #  include <X11/Xlib.h>
 #  include <X11/Xutil.h>
 #  include <X11/Xatom.h>
 #  include <fcntl.h>
 #  include <X11/keysym.h>
+#  ifdef MINIQT_OPENGL
+#    include <GL/gl.h>
+#    include <GL/glx.h>
+#  endif
 #  include <locale.h>
 #  include <sys/select.h>
 #  include <sys/time.h>
@@ -413,6 +421,20 @@ Size platformMeasure(const String& s, int fontPx);
 void platformWake();                     // wakes the event loop (from any thread)
 void platformSetClipboard(const String& s);
 String platformGetClipboard();
+/* native child windows inside a window (RenderView / GLWidget). kind 0 = plain, 1 = OpenGL */
+void* platformChildCreate(Widget* top, int kind, void* owner);
+void platformChildPlace(void* child, const Rect& r, bool visible);
+void platformChildDestroy(void* child);
+bool platformChildDead(void* child);              // its window was closed (the OS destroyed it with it)
+uintptr_t platformChildHandle(void* child);       // X11 Window / NSView*
+Size platformChildPixelSize(void* child, const Size& s);
+bool platformGLMakeCurrent(void* child);
+void platformGLDoneCurrent(void* child);
+void platformGLSwap(void* child);
+void* platformGLSaveCurrent();                    // whatever GL context is current now (SDL's...)
+void platformGLRestoreCurrent(void* saved);       // ...made current again (and the saved record freed)
+void mqSyncNativeChildren(Widget* top);
+void mqChildExposed(void* owner);
 int  platformFontHeight(int fontPx);
 
 /* ================= 6. theme ================= */
@@ -2372,6 +2394,138 @@ private:
 };
 inline bool mqDispatchShortcut(Widget* top, const KeyEvent& e) { return MenuBar::dispatchShortcut(top, e); }
 
+/* ================= 12c. native render areas: RenderView (SDL / your own drawing) and GLWidget ================= */
+
+/* RenderView: a real OS window inside the miniqt window, where SDL, OpenGL, a video player... can draw.
+     nativeWindow()  the handle: the X11 Window on Linux, the NSView* on macOS (0 until the window is shown)
+     signals: nativeCreated (the handle exists - e.g. call SDL_CreateWindowFrom here), resized(w, h) in pixels,
+              exposed (the area needs a redraw)
+   It follows the layout (moves / resizes / hides with its tab like any widget). Without anything drawing into
+   it, it is black and mouse clicks go to the RenderView like to any widget. Once SDL takes it over, SDL gets
+   its mouse and keyboard events.
+   Note: a native window can't be partly clipped by miniqt, so don't put a RenderView inside a ScrollArea. */
+class RenderView : public Widget {
+public:
+    explicit RenderView(Widget* parent = nullptr) : Widget(parent), alive_(std::make_shared<bool>(true)) { all().push_back(this); }
+    ~RenderView() override {
+        *alive_ = false;
+        auto& a = all(); a.erase(std::remove(a.begin(), a.end(), this), a.end());
+        if (child_) { platformChildDestroy(child_); child_ = nullptr; }
+    }
+    uintptr_t nativeWindow() {
+        if (!child_ || platformChildDead(child_)) sync();
+        return (child_ && !platformChildDead(child_)) ? platformChildHandle(child_) : 0;
+    }
+    Size pixelSize() const { return child_ ? platformChildPixelSize(child_, Size(width(), height())) : Size(width(), height()); }
+    Size sizeHint() const override { return Size(320, 240); }
+    void paintEvent(Painter& p) override { p.fillRect(rect(), Color(0, 0, 0)); }   // only seen before the native window exists
+    Signal<> nativeCreated;
+    Signal<int, int> resized;
+    Signal<> exposed;
+protected:
+    virtual int nativeKind() const { return 0; }
+    virtual void handleCreated() { nativeCreated.emit(); }
+    virtual void handleResized(int w, int h) { resized.emit(w, h); }
+    virtual void handleExposed() { exposed.emit(); }
+    void* child_ = nullptr;
+    std::shared_ptr<bool> alive_;
+    void sync() {
+        if (child_ && platformChildDead(child_)) { platformChildDestroy(child_); child_ = nullptr; }   // its window was closed
+        Widget* top = topLevel();
+        if (!top->nativeHandle()) return;
+        bool vis = isVisible() && width() > 0 && height() > 0;
+        bool created = false;
+        if (!child_) {
+            if (!vis) return;
+            child_ = platformChildCreate(top, nativeKind(), this);
+            if (!child_) return;
+            created = true; placedOk_ = false; sized_ = Size(-1, -1);
+        }
+        Point p = posInWindow();
+        Rect r(p.x, p.y, width(), height());
+        if (!placedOk_ || r.x != placed_.x || r.y != placed_.y || r.w != placed_.w || r.h != placed_.h || vis != placedVis_) {
+            platformChildPlace(child_, r, vis);
+            placed_ = r; placedVis_ = vis; placedOk_ = true;
+        }
+        std::shared_ptr<bool> alive = alive_;
+        if (created) { handleCreated(); if (!*alive || !child_) return; }
+        if (vis && (sized_.w != width() || sized_.h != height())) {
+            sized_ = Size(width(), height());
+            Size px = pixelSize();
+            handleResized(px.w, px.h);
+        }
+    }
+private:
+    friend void mqSyncNativeChildren(Widget*);
+    friend void mqChildExposed(void*);
+    Rect placed_;
+    bool placedOk_ = false, placedVis_ = false;
+    Size sized_ = Size(-1, -1);
+    static std::vector<RenderView*>& all() { static std::vector<RenderView*> v; return v; }
+};
+
+// called by the backends just before a window is painted: create / move / show / hide the native areas
+void mqSyncNativeChildren(Widget* top) {
+    std::vector<RenderView*> list = RenderView::all();          // a slot may create or delete views
+    for (RenderView* v : list) {
+        auto& a = RenderView::all();
+        if (std::find(a.begin(), a.end(), v) == a.end()) continue;
+        if (v->topLevel() == top) v->sync();
+    }
+}
+void mqChildExposed(void* owner) {
+    auto& a = RenderView::all();
+    RenderView* v = (RenderView*)owner;
+    if (std::find(a.begin(), a.end(), v) != a.end()) v->handleExposed();
+}
+
+#ifdef MINIQT_OPENGL
+/* GLWidget: like QOpenGLWidget. Subclass it and override initializeGL / resizeGL / paintGL; call update()
+   to have it redrawn (e.g. from a Timer for animation). The OpenGL context is current inside those three.
+   Build with -DMINIQT_OPENGL and -lGL (Linux) / -framework OpenGL (macOS). Legacy (compatibility) OpenGL. */
+class GLWidget : public RenderView {
+public:
+    explicit GLWidget(Widget* parent = nullptr) : RenderView(parent) {}
+    void update() { requestRender(); }                  // redraw soon (several calls = one frame)
+    bool makeCurrent() { return child_ && !platformChildDead(child_) && platformGLMakeCurrent(child_); }
+    void doneCurrent() { if (child_) platformGLDoneCurrent(child_); }
+    bool isValid() const { return child_ && !platformChildDead(child_) && inited_; }
+    int frameCount() const { return frames_; }          // frames drawn so far
+    Signal<> frameSwapped;
+protected:
+    virtual void initializeGL() {}
+    virtual void resizeGL(int w, int h) { (void)w; (void)h; }
+    virtual void paintGL() {}
+    int nativeKind() const override { return 1; }
+    void handleCreated() override { inited_ = false; RenderView::handleCreated(); requestRender(); }   // a new context: initializeGL again
+    void handleResized(int w, int h) override { resizePending_ = true; RenderView::handleResized(w, h); requestRender(); }
+    void handleExposed() override { RenderView::handleExposed(); requestRender(); }
+private:
+    bool inited_ = false, resizePending_ = false, pending_ = false;
+    int frames_ = 0;
+    void requestRender() {
+        if (pending_) return;
+        pending_ = true;
+        std::shared_ptr<bool> alive = alive_;
+        Application::post([this, alive] { if (!*alive) return; pending_ = false; render(); });
+    }
+    void render() {
+        if (!child_ || platformChildDead(child_) || !isVisible()) return;
+        // another GL user in the program (SDL's renderer, a 2nd toolkit) may have its context current and
+        // assume it stays current: put it back after drawing, or its next frame lands in this widget
+        void* saved = platformGLSaveCurrent();
+        if (!platformGLMakeCurrent(child_)) { platformGLRestoreCurrent(saved); return; }
+        if (!inited_) { inited_ = true; initializeGL(); resizePending_ = true; }
+        if (resizePending_) { resizePending_ = false; Size px = pixelSize(); resizeGL(px.w, px.h); }
+        paintGL();
+        platformGLSwap(child_);
+        platformGLRestoreCurrent(saved);
+        ++frames_;
+        frameSwapped.emit();
+    }
+};
+#endif
+
 namespace MessageBox {
 
 inline void show(const String& title, const String& text) {
@@ -2636,6 +2790,25 @@ int wakePipe[2] = { -1, -1 };                   // Application::post() from othe
 Window clipWin = 0;                             // owns our CLIPBOARD selection
 std::string clipText;                           // what we offer while we own it
 Atom aClipboard = 0, aUtf8 = 0, aTargets = 0, aProp = 0;
+struct Child {                                  // a RenderView / GLWidget window
+    Window win = 0, top = 0;                    // win 0 = gone (destroyed with its top window)
+    void* owner = nullptr;
+#ifdef MINIQT_OPENGL
+    GLXContext ctx = nullptr;
+    XVisualInfo* vi = nullptr;
+    Colormap cmap = 0;
+#endif
+};
+std::vector<Child*> children;
+void freeChildGL(Child* c) {
+#ifdef MINIQT_OPENGL
+    if (c->ctx) { if (glXGetCurrentContext() == c->ctx) glXMakeCurrent(dpy, None, nullptr); glXDestroyContext(dpy, c->ctx); c->ctx = nullptr; }
+    if (c->cmap) { XFreeColormap(dpy, c->cmap); c->cmap = 0; }
+    if (c->vi) { XFree(c->vi); c->vi = nullptr; }
+#else
+    (void)c;
+#endif
+}
 int cascade = 0;
 
 inline Window winOf(Widget* w) { return (Window)(uintptr_t)w->nativeHandle(); }
@@ -2810,6 +2983,8 @@ void platformHide(Widget* w) {
 void platformClose(Widget* w) {
     Window win = x11::winOf(w);
     if (!win) return;
+    for (x11::Child* c : x11::children)            // X destroys the child windows with it: mark them gone
+        if (c->top == win && c->win) { x11::freeChildGL(c); c->win = 0; }
     x11::dirty.erase(std::remove(x11::dirty.begin(), x11::dirty.end(), w), x11::dirty.end());
     auto b = x11::bufs.find(win);
     if (b != x11::bufs.end()) {
@@ -2829,6 +3004,7 @@ void platformRepaint(Widget* top) {
 
 void x11::paintNow(Widget* top) {
     if (!top || !top->isVisible() || !top->nativeHandle()) return;
+    mqSyncNativeChildren(top);                 // RenderView / GLWidget windows follow the layout
     Window win = x11::winOf(top);
     int W = top->width(), H = top->height();
     if (W < 1 || H < 1) return;
@@ -2863,6 +3039,9 @@ void Application::handleXEvent(const XEvent& e) {
         return;
     }
     if (e.type == SelectionClear) { if (e.xselectionclear.window == x11::clipWin) x11::clipText.clear(); return; }
+    if (e.type == Expose)
+        for (x11::Child* c : x11::children)
+            if (c->win && c->win == e.xexpose.window) { if (e.xexpose.count == 0) mqChildExposed(c->owner); return; }
     auto it = x11::wins.find(e.xany.window);
     Widget* w = (it != x11::wins.end()) ? it->second : nullptr;
     switch (e.type) {
@@ -2935,6 +3114,8 @@ void Application::handleXEvent(const XEvent& e) {
         break;
     case LeaveNotify:
         // clears hover; not while a button is held (a slider drag would jump to the start)
+        // NotifyInferior = the pointer only went onto a RenderView window inside: still in the window
+        if (e.xcrossing.detail == NotifyInferior) break;
         if (w && !(e.xcrossing.state & (Button1Mask | Button2Mask | Button3Mask))) deliverMove(w, -1, -1);
         break;
     default: break;
@@ -3001,6 +3182,106 @@ Application::Application(int& argc, char** argv) {
     x11::aTargets = XInternAtom(x11::dpy, "TARGETS", False);
     x11::aProp = XInternAtom(x11::dpy, "MQT_CLIPBOARD", False);
     x11::clipWin = XCreateSimpleWindow(x11::dpy, DefaultRootWindow(x11::dpy), 0, 0, 1, 1, 0, 0, 0);
+}
+
+void* platformChildCreate(Widget* top, int kind, void* owner) {
+    Window tw = x11::winOf(top);
+    if (!tw || !x11::dpy) return nullptr;
+    x11::Child* c = new x11::Child();
+    c->top = tw; c->owner = owner;
+    XSetWindowAttributes a; std::memset(&a, 0, sizeof a);
+    a.event_mask = ExposureMask;                 // mouse / keys are NOT selected: they go to the miniqt window, or to SDL
+    if (kind == 1) {
+#ifdef MINIQT_OPENGL
+        int at1[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_DEPTH_SIZE, 24, None };
+        int at2[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 16, None };
+        int at3[] = { GLX_RGBA, GLX_DOUBLEBUFFER, None };
+        c->vi = glXChooseVisual(x11::dpy, x11::screen, at1);
+        if (!c->vi) c->vi = glXChooseVisual(x11::dpy, x11::screen, at2);
+        if (!c->vi) c->vi = glXChooseVisual(x11::dpy, x11::screen, at3);
+        if (!c->vi) { fprintf(stderr, "miniqt: no OpenGL (GLX) visual on this display\n"); delete c; return nullptr; }
+        c->cmap = XCreateColormap(x11::dpy, tw, c->vi->visual, AllocNone);
+        a.colormap = c->cmap; a.border_pixel = 0;
+        c->win = XCreateWindow(x11::dpy, tw, 0, 0, 1, 1, 0, c->vi->depth, InputOutput, c->vi->visual,
+                               CWColormap | CWBorderPixel | CWEventMask, &a);
+        c->ctx = glXCreateContext(x11::dpy, c->vi, nullptr, True);
+        if (!c->ctx) c->ctx = glXCreateContext(x11::dpy, c->vi, nullptr, False);
+        if (!c->ctx) {
+            fprintf(stderr, "miniqt: could not create an OpenGL context\n");
+            XDestroyWindow(x11::dpy, c->win); x11::freeChildGL(c); delete c; return nullptr;
+        }
+#else
+        delete c; return nullptr;                // GLWidget needs -DMINIQT_OPENGL
+#endif
+    } else {
+        a.background_pixel = BlackPixel(x11::dpy, x11::screen);
+        c->win = XCreateWindow(x11::dpy, tw, 0, 0, 1, 1, 0, CopyFromParent, InputOutput, CopyFromParent,
+                               CWBackPixel | CWEventMask, &a);
+    }
+    x11::children.push_back(c);
+    XSync(x11::dpy, False);    // the server has it NOW: SDL etc. use their own X connection and query it right away
+    return c;
+}
+void platformChildPlace(void* child, const Rect& r, bool visible) {
+    x11::Child* c = (x11::Child*)child;
+    if (!c || !c->win) return;
+    XMoveResizeWindow(x11::dpy, c->win, r.x, r.y, std::max(1, r.w), std::max(1, r.h));
+    if (visible) XMapWindow(x11::dpy, c->win); else XUnmapWindow(x11::dpy, c->win);
+    XSync(x11::dpy, False);    // placed before anyone (SDL) asks for its size
+}
+void platformChildDestroy(void* child) {
+    x11::Child* c = (x11::Child*)child;
+    if (!c) return;
+    x11::children.erase(std::remove(x11::children.begin(), x11::children.end(), c), x11::children.end());
+    if (c->win && x11::dpy) { x11::freeChildGL(c); XDestroyWindow(x11::dpy, c->win); XFlush(x11::dpy); }
+    else x11::freeChildGL(c);
+    delete c;
+}
+bool platformChildDead(void* child) { return !child || ((x11::Child*)child)->win == 0; }
+uintptr_t platformChildHandle(void* child) { return child ? (uintptr_t)((x11::Child*)child)->win : 0; }
+Size platformChildPixelSize(void*, const Size& s) { return s; }
+bool platformGLMakeCurrent(void* child) {
+#ifdef MINIQT_OPENGL
+    x11::Child* c = (x11::Child*)child;
+    return c && c->win && c->ctx && glXMakeCurrent(x11::dpy, c->win, c->ctx) == True;
+#else
+    (void)child; return false;
+#endif
+}
+void platformGLDoneCurrent(void*) {
+#ifdef MINIQT_OPENGL
+    glXMakeCurrent(x11::dpy, None, nullptr);
+#endif
+}
+void platformGLSwap(void* child) {
+#ifdef MINIQT_OPENGL
+    x11::Child* c = (x11::Child*)child;
+    if (c && c->win) glXSwapBuffers(x11::dpy, c->win);
+#else
+    (void)child;
+#endif
+}
+#ifdef MINIQT_OPENGL
+struct MqGLSaved { Display* dpy; GLXDrawable draw; GLXDrawable read; GLXContext ctx; };
+#endif
+void* platformGLSaveCurrent() {
+#ifdef MINIQT_OPENGL
+    GLXContext ctx = glXGetCurrentContext();
+    if (!ctx) return nullptr;
+    return new MqGLSaved{ glXGetCurrentDisplay(), glXGetCurrentDrawable(), glXGetCurrentReadDrawable(), ctx };
+#else
+    return nullptr;
+#endif
+}
+void platformGLRestoreCurrent(void* saved) {
+#ifdef MINIQT_OPENGL
+    MqGLSaved* sv = (MqGLSaved*)saved;
+    if (!sv) return;
+    if (glXGetCurrentContext() != sv->ctx && sv->dpy) glXMakeContextCurrent(sv->dpy, sv->draw, sv->read, sv->ctx);
+    delete sv;
+#else
+    (void)saved;
+#endif
 }
 
 void platformWake() {
@@ -3088,6 +3369,22 @@ Application::~Application() {
         mqt::Application::instance()->requestClose(self.widget);
     return NO;                     // we hide it ourselves; the C++ Widget owns the window
 }
+@end
+
+@interface MQChildView : NSView {                  // a RenderView / GLWidget area
+@public
+    void* owner_;
+}
+@end
+@implementation MQChildView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return YES; }
+- (void)drawRect:(NSRect)r {
+    [[NSColor blackColor] setFill];
+    NSRectFill(r);
+    if (owner_) mqt::mqChildExposed(owner_);
+}
+// mouse events are not handled here: they go up to the MQView (the miniqt window), unless SDL takes over the view
 @end
 
 @implementation MQView
@@ -3223,6 +3520,15 @@ Application::~Application() {
 namespace mqt {
 
 struct MacTop { NSWindow* win; MQView* view; MQWinDelegate* delegate; };
+struct MacChild {                                // a RenderView / GLWidget
+    MQChildView* view = nil;
+    MacTop* top = nullptr;
+    bool dead = false;                           // its window was closed
+#ifdef MINIQT_OPENGL
+    NSOpenGLContext* ctx = nil;
+#endif
+};
+static std::vector<MacChild*> g_children;
 static int g_cascade = 0;
 static std::vector<Widget*> g_dirty;            // windows to display before the loop sleeps
 static MQQuitTarget* g_quitTarget = nil;
@@ -3375,6 +3681,14 @@ void platformHide(Widget* w) {
 void platformClose(Widget* w) {
     MacTop* t = (MacTop*)w->nativeHandle();
     if (!t) return;
+    for (MacChild* c : g_children) {               // its RenderView areas go with it
+        if (c->top != t || c->dead) continue;
+#ifdef MINIQT_OPENGL
+        if (c->ctx) { if ([NSOpenGLContext currentContext] == c->ctx) [NSOpenGLContext clearCurrentContext]; [c->ctx clearDrawable]; }
+#endif
+        [c->view removeFromSuperview];
+        c->dead = true;
+    }
     g_dirty.erase(std::remove(g_dirty.begin(), g_dirty.end(), w), g_dirty.end());
     t->view->w_ = nullptr;                          // no more events into a deleted widget
     t->delegate.widget = nullptr;
@@ -3413,7 +3727,7 @@ void Application::execStep() {
         std::vector<Widget*> list; list.swap(g_dirty);         // paint what changed, once
         for (Widget* w : list) {
             MacTop* mt = (MacTop*)w->nativeHandle();
-            if (mt && w->isVisible()) [mt->win displayIfNeeded];
+            if (mt && w->isVisible()) { mqSyncNativeChildren(w); [mt->win displayIfNeeded]; }
         }
     }
 }
@@ -3445,6 +3759,114 @@ Application::~Application() {
     if (g_app_ == this) g_app_ = nullptr;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"     // NSOpenGL* is deprecated but still works
+void* platformChildCreate(Widget* top, int kind, void* owner) {
+    MacTop* t = (MacTop*)top->nativeHandle();
+    if (!t) return nullptr;
+    MacChild* c = new MacChild();
+    c->top = t;
+    MQChildView* v = [[MQChildView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+    v->owner_ = owner;
+    if (kind == 1) {
+#ifdef MINIQT_OPENGL
+        NSOpenGLPixelFormatAttribute at[] = { NSOpenGLPFADoubleBuffer, NSOpenGLPFAColorSize, 24, NSOpenGLPFADepthSize, 24, 0 };
+        NSOpenGLPixelFormat* pf = [[NSOpenGLPixelFormat alloc] initWithAttributes:at];
+        if (pf) { c->ctx = [[NSOpenGLContext alloc] initWithFormat:pf shareContext:nil]; MQ_RELEASE(pf); }
+        if (!c->ctx) { fprintf(stderr, "miniqt: could not create an OpenGL context\n"); v->owner_ = nullptr; MQ_RELEASE(v); delete c; return nullptr; }
+        [v setWantsBestResolutionOpenGLSurface:YES];
+#else
+        v->owner_ = nullptr; MQ_RELEASE(v); delete c; return nullptr;   // GLWidget needs -DMINIQT_OPENGL
+#endif
+    }
+    c->view = v;
+    [t->view addSubview:v];
+    g_children.push_back(c);
+    return c;
+}
+void platformChildPlace(void* child, const Rect& r, bool visible) {
+    MacChild* c = (MacChild*)child;
+    if (!c || c->dead) return;
+    [c->view setFrame:NSMakeRect(r.x, r.y, std::max(1, r.w), std::max(1, r.h))];
+    [c->view setHidden:!visible];
+#ifdef MINIQT_OPENGL
+    if (c->ctx && [c->ctx view] == c->view) [c->ctx update];
+#endif
+}
+void platformChildDestroy(void* child) {
+    MacChild* c = (MacChild*)child;
+    if (!c) return;
+    g_children.erase(std::remove(g_children.begin(), g_children.end(), c), g_children.end());
+#ifdef MINIQT_OPENGL
+    if (c->ctx) { if ([NSOpenGLContext currentContext] == c->ctx) [NSOpenGLContext clearCurrentContext]; [c->ctx clearDrawable]; MQ_RELEASE(c->ctx); }
+#endif
+    if (!c->dead) [c->view removeFromSuperview];
+    c->view->owner_ = nullptr;
+    MQ_RELEASE(c->view);
+    delete c;
+}
+bool platformChildDead(void* child) { return !child || ((MacChild*)child)->dead; }
+uintptr_t platformChildHandle(void* child) { return child ? (uintptr_t)(__bridge void*)((MacChild*)child)->view : 0; }
+Size platformChildPixelSize(void* child, const Size& s) {
+    MacChild* c = (MacChild*)child;
+    if (!c || c->dead) return s;
+    NSRect b = [c->view convertRectToBacking:[c->view bounds]];      // Retina: 2x the points
+    return Size((int)b.size.width, (int)b.size.height);
+}
+bool platformGLMakeCurrent(void* child) {
+#ifdef MINIQT_OPENGL
+    MacChild* c = (MacChild*)child;
+    if (!c || c->dead || !c->ctx) return false;
+    if ([c->ctx view] != c->view) [c->ctx setView:c->view];
+    [c->ctx makeCurrentContext];
+    return true;
+#else
+    (void)child; return false;
+#endif
+}
+void platformGLDoneCurrent(void*) {
+#ifdef MINIQT_OPENGL
+    [NSOpenGLContext clearCurrentContext];
+#endif
+}
+void platformGLSwap(void* child) {
+#ifdef MINIQT_OPENGL
+    MacChild* c = (MacChild*)child;
+    if (c && !c->dead && c->ctx) [c->ctx flushBuffer];
+#else
+    (void)child;
+#endif
+}
+#ifdef MINIQT_OPENGL
+struct MqGLSaved { NSOpenGLContext* ctx = nil; };
+#endif
+void* platformGLSaveCurrent() {
+#ifdef MINIQT_OPENGL
+    NSOpenGLContext* cur = [NSOpenGLContext currentContext];
+    if (!cur) return nullptr;
+    MqGLSaved* sv = new MqGLSaved();
+    sv->ctx = cur;
+#if !__has_feature(objc_arc)
+    [cur retain];
+#endif
+    return sv;
+#else
+    return nullptr;
+#endif
+}
+void platformGLRestoreCurrent(void* saved) {
+#ifdef MINIQT_OPENGL
+    MqGLSaved* sv = (MqGLSaved*)saved;
+    if (!sv) return;
+    if ([NSOpenGLContext currentContext] != sv->ctx) [sv->ctx makeCurrentContext];
+    MQ_RELEASE(sv->ctx);
+    delete sv;
+#else
+    (void)saved;
+#endif
+}
+#pragma clang diagnostic pop
+
 void platformWake() {                    // from any thread: an application-defined event wakes nextEventMatchingMask
     if (!NSApp) return;
     @autoreleasepool {
@@ -3472,6 +3894,7 @@ String platformGetClipboard() {
 
 #endif /* __APPLE__ */
 
+#ifndef MINIQT_NO_DEMO   /* define it to include miniqt.cpp in your own program */
 /* ============================================================
  * 17. DEMO APPLICATION
  * ============================================================ */
@@ -3686,3 +4109,4 @@ int main(int argc, char** argv) {
     win.show();
     return app.exec();
 }
+#endif /* MINIQT_NO_DEMO */
